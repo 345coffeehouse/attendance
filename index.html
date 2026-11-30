@@ -526,6 +526,7 @@ const SCRIPT_NEEDS = [
   { id: "floor-late", label: "charging whole late minutes only" },
   { id: "owner-tier", label: "telling the owner's device apart from HR's" },
   { id: "schedule-history", label: "paying old shifts against the roster of the day" },
+  { id: "pay-periods", label: "sharing your pay periods and holidays across devices" },
 ];
 
 /* ------------------------- storage ------------------------- */
@@ -594,7 +595,8 @@ const DEFAULT_SETTINGS = {
   requirePhoto: true,
   requireLocation: true,
   shopLat: "", shopLng: "", shopRadius: 150,
-  payPeriod: "semi",           // weekly | semi | monthly
+  payPeriod: "semi",           // weekly | semi | monthly | custom
+  payPeriods: [],              // custom: [{from,to,pay}] — you set these by hand
   adminPin: "1234",
   sssRate: 0, philhealthRate: 0, pagibigFixed: 0,   // optional deductions
   syncUrl: "", syncSecret: "", syncPhotos: true,    // Google Sheets backend
@@ -947,7 +949,10 @@ const Sync = {
       roundToMinutes: s.roundToMinutes,
       maxShiftHours: s.maxShiftHours, deductUndertime: s.deductUndertime, detectSwaps: s.detectSwaps,
       holidayPremiums: s.holidayPremiums, regularHolidayMult: s.regularHolidayMult,
-      specialHolidayMult: s.specialHolidayMult, holidays: s.holidays || []
+      specialHolidayMult: s.specialHolidayMult, holidays: s.holidays || [],
+      // periods and holidays decide which payout a shift lands in, so every
+      // device must agree about them — not just about the hourly arithmetic
+      payPeriod: s.payPeriod, payPeriods: s.payPeriods || []
     };
   },
 
@@ -1666,7 +1671,38 @@ function money(n) {
 const empById = id => EMPLOYEES.find(e => e.id === id) || removedById(id) || undefined;
 
 /* ------------------------- pay periods ------------------------- */
+/* ===================================================================
+   PAY PERIODS
+
+   The built-in patterns (1–15 / 16–end, weekly, monthly) are rules a computer
+   can work out. This shop's are not: periods run 1–14 and 15–end, payday is
+   the 15th and the last day of the month, and when a payday lands on a Sunday
+   or a holiday it moves earlier — which drags the period boundary with it, so
+   one fortnight becomes 1–13 and the next starts on the 14th. The rule also
+   bends around which holiday it is.
+
+   Rather than guess at a rule that has exceptions, the owner sets the dates.
+   =================================================================== */
+const usingCustomPeriods = () => SETTINGS.payPeriod === "custom" && (SETTINGS.payPeriods || []).length > 0;
+/** The custom periods, oldest first, junk dropped. */
+function customPeriods() {
+  return (SETTINGS.payPeriods || [])
+    .filter(p => p && p.from && p.to && p.from <= p.to)
+    .slice()
+    .sort((a, b) => a.from.localeCompare(b.from));
+}
+function periodLabel(p) {
+  return `${fmtDateShort(p.from)} – ${fmtDateShort(p.to)}${p.pay ? " · paid " + fmtDateShort(p.pay) : ""}`;
+}
+
 function periodsFor(year, month) { // month 0-11
+  if (usingCustomPeriods()) {
+    // a period belongs to the month its LAST day falls in, so each appears once
+    const tag = `${year}-${pad(month + 1)}`;
+    return customPeriods()
+      .filter(p => p.to.slice(0, 7) === tag)
+      .map(p => ({ from: p.from, to: p.to, pay: p.pay || "", label: periodLabel(p) }));
+  }
   const last = new Date(year, month + 1, 0).getDate();
   if (SETTINGS.payPeriod === "monthly") return [{ from: `${year}-${pad(month + 1)}-01`, to: `${year}-${pad(month + 1)}-${pad(last)}`, label: "Full month" }];
   if (SETTINGS.payPeriod === "semi") return [
@@ -2408,9 +2444,16 @@ function liveBoard(active, tk) {
 }
 
 function currentPeriod() {
+  const tk = todayKey();
+  if (usingCustomPeriods()) {
+    const all = customPeriods();
+    // the one containing today, else the most recent one that has finished
+    const inIt = all.find(p => tk >= p.from && tk <= p.to);
+    const pick = inIt || all.filter(p => p.to < tk).pop() || all[0];
+    return { from: pick.from, to: pick.to, pay: pick.pay || "", label: periodLabel(pick) };
+  }
   const now = new Date();
   const ps = periodsFor(now.getFullYear(), now.getMonth());
-  const tk = todayKey();
   return ps.find(p => tk >= p.from && tk <= p.to) || ps[0];
 }
 
@@ -2758,11 +2801,19 @@ function renderPayroll() {
   if (!PF.from) { const p = currentPeriod(); PF.from = p.from; PF.to = p.to; }
   const now = new Date();
   const opts = [];
-  for (let back = 0; back < 6; back++) {
-    const d = new Date(now.getFullYear(), now.getMonth() - back, 1);
-    periodsFor(d.getFullYear(), d.getMonth()).forEach(p => opts.push(Object.assign({}, p, {
-      text: `${d.toLocaleDateString(undefined, { month: "short", year: "numeric" })} — ${p.label}`
-    })));
+  if (usingCustomPeriods()) {
+    // newest first, and nothing from the future — you can't pay a period that
+    // hasn't started
+    customPeriods().slice().reverse()
+      .filter(p => p.from <= todayKey())
+      .forEach(p => opts.push({ from: p.from, to: p.to, text: periodLabel(p) }));
+  } else {
+    for (let back = 0; back < 6; back++) {
+      const d = new Date(now.getFullYear(), now.getMonth() - back, 1);
+      periodsFor(d.getFullYear(), d.getMonth()).forEach(p => opts.push(Object.assign({}, p, {
+        text: `${d.toLocaleDateString(undefined, { month: "short", year: "numeric" })} — ${p.label}`
+      })));
+    }
   }
   $("#t-payroll").innerHTML = `
     <div class="card pad-sm noprint">
@@ -2778,6 +2829,7 @@ function renderPayroll() {
         <span class="small muted">${SETTINGS.standardHours}h regular · OT ×${SETTINGS.otMultiplier} after ${SETTINGS.standardHours}h${SETTINGS.breakMinutes > 0 ? ` · ${SETTINGS.breakMinutes}m unpaid break past ${SETTINGS.breakAfterHours}h` : " · no unpaid break"}</span>
         <span class="grow"></span>
         <button class="btn sm" id="pCsv">⬇ Payroll CSV</button>
+        <button class="btn sm primary" id="pCash">💰 Payout summary</button>
         <button class="btn sm" id="pSlips">🧾 Payslips</button>
         <button class="btn sm" id="pPrint">🖨 Print</button>
       </div>
@@ -2787,6 +2839,7 @@ function renderPayroll() {
   $("#pFrom").onchange = e => { PF.from = e.target.value; drawPayroll(); };
   $("#pTo").onchange = e => { PF.to = e.target.value; drawPayroll(); };
   $("#pCsv").onclick = exportPayrollCsv;
+  $("#pCash").onclick = showCashToPrepare;
   $("#pSlips").onclick = showPayslips;
   $("#pPrint").onclick = () => window.print();
   drawPayroll();
@@ -2829,7 +2882,10 @@ function drawPayroll() {
   $("#pOut").innerHTML = `
     <div class="card">
       <div class="spread" style="margin-bottom:4px">
-        <h3 style="font-size:17px">Payroll · ${fmtDateShort(PF.from)} – ${fmtDateShort(PF.to)}</h3>
+        <h3 style="font-size:17px">Payroll · ${fmtDateShort(PF.from)} – ${fmtDateShort(PF.to)}${(() => {
+          const p = customPeriods().find(x => x.from === PF.from && x.to === PF.to);
+          return p && p.pay ? `<br><span class="small muted" style="font-weight:400">Payout day: ${fmtDateShort(p.pay)}</span>` : "";
+        })()}</h3>
         <div class="center"><div class="tiny muted">TOTAL NET PAYOUT</div><div style="font-size:22px;font-weight:700">${money(t.net)}</div></div>
       </div>
       ${openWarn ? `<div class="strip err" style="margin:10px 0"><span class="dot"></span>${openWarn} shift${openWarn > 1 ? "s have" : " has"} no time out and count as 0 hours. Fix them in Records before paying out.</div>` : ""}
@@ -2961,6 +3017,64 @@ function editAdjustments(empId) {
     };
   }, 40);
 }
+/* ===================================================================
+   PAYOUT SUMMARY
+
+   The payroll table answers "what does everyone earn" and buries the answer in
+   fourteen columns. This answers the question asked on payday: how much do I
+   send in total, and who gets what. Net figures only — advances and
+   contributions already taken off — because that is the number that leaves the
+   bank account.
+   =================================================================== */
+function showCashToPrepare() {
+  const rows = payrollData().filter(r => r.net > 0.004);
+  if (!rows.length) { toast("Nobody is owed anything in this period."); return; }
+  const per = `${fmtDateShort(PF.from)} – ${fmtDateShort(PF.to)}`;
+  const period = customPeriods().find(x => x.from === PF.from && x.to === PF.to);
+  const grand = rows.reduce((n, r) => n + r.net, 0);
+
+  const body = `
+    <div class="center" style="padding:6px 0 16px">
+      <div class="tiny muted">TOTAL TO SEND · ${esc(per)}</div>
+      <div style="font-size:34px;font-weight:700;letter-spacing:-.02em">${money(grand)}</div>
+      <div class="small muted">${rows.length} ${rows.length > 1 ? "people" : "person"}${period && period.pay ? ` · payout day ${fmtDateShort(period.pay)}` : ""}</div>
+    </div>
+    <div class="tbl-scroll"><table>
+      <thead><tr><th>Employee</th><th class="num">Gross</th><th class="num">Taken off</th><th class="num">To send</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td><strong>${esc(r.e.name)}</strong><br><span class="tiny muted">${esc(r.e.role || "Staff")}</span></td>
+        <td class="num">${money(r.gross)}</td>
+        <td class="num">${(r.ded + r.adjSum)
+          ? `<span style="color:var(--danger)" title="${esc(r.adj.map(a => `${a.label} ${a.amount < 0 ? "+" : "−"}${money(Math.abs(a.amount))}`).join(" · ")) || "contributions"}">−${money(r.ded + r.adjSum).slice(1)}</span>`
+          : "—"}</td>
+        <td class="num"><strong>${money(r.net)}</strong></td>
+      </tr>`).join("")}</tbody>
+      <tfoot><tr><td>TOTAL</td><td class="num">${money(rows.reduce((n, r) => n + r.gross, 0))}</td>
+        <td class="num">${money(rows.reduce((n, r) => n + r.ded + r.adjSum, 0))}</td>
+        <td class="num"><strong>${money(grand)}</strong></td></tr></tfoot>
+    </table></div>
+    <div class="note" style="margin-top:12px"><strong>To send</strong> is net: gross pay less any contributions and less anything logged under Adjust, such as a cash advance. Hover <em>Taken off</em> to see what each deduction was for.</div>`;
+
+  modal({
+    title: "Payout summary · " + per,
+    wide: true,
+    body: body + `<div class="row wrap-r" style="margin-top:12px"><button class="btn sm" id="payCopy">📋 Copy the list</button></div>`,
+    actions: [{ label: "Print", cls: "primary", onClick: () => printHtml("Payout summary — " + per, body) }]
+  });
+  setTimeout(() => {
+    const el = $("#modalRoot .overlay:last-child"); if (!el) return;
+    const btn = $("#payCopy", el); if (!btn) return;
+    // plain text, for pasting into a banking app or a message
+    const text = [`Payout ${per}`]
+      .concat(rows.map(r => `${r.e.name} — ${money(r.net)}`))
+      .concat([`TOTAL — ${money(grand)}`]).join("\n");
+    btn.onclick = async () => {
+      try { await navigator.clipboard.writeText(text); toast("Copied — paste it wherever you need"); }
+      catch (e) { toast("Couldn't copy here — use Print instead"); }
+    };
+  }, 40);
+}
+
 function showPayslips() {
   const rows = payrollData();
   if (!rows.length) { toast("Nothing to generate."); return; }
@@ -3366,7 +3480,8 @@ function renderSettings() {
         <div class="field"><label class="f">Pay period</label><select id="sPeriod">
           <option value="weekly" ${s.payPeriod === "weekly" ? "selected" : ""}>Weekly (Mon–Sun)</option>
           <option value="semi" ${s.payPeriod === "semi" ? "selected" : ""}>Semi-monthly (1–15, 16–end)</option>
-          <option value="monthly" ${s.payPeriod === "monthly" ? "selected" : ""}>Monthly</option></select></div>
+          <option value="monthly" ${s.payPeriod === "monthly" ? "selected" : ""}>Monthly</option>
+          <option value="custom" ${s.payPeriod === "custom" ? "selected" : ""}>Custom — I set the dates myself</option></select></div>
       </div>
       ${chk("sUnder", "Deduct minutes left early", s.deductUndertime !== false, "Leaving before the shift ends is charged per minute, the same as arriving late. Turn off to pay the full shift regardless of when they clock out.")}
       ${chk("sSwaps", "Auto-detect shift swaps", s.detectSwaps !== false, "Snaps a clock-in to whichever shift in the roster it's closest to, so someone covering a closing shift isn't recorded as six hours late. You can override any record in Records → Edit.")}
@@ -3376,6 +3491,19 @@ function renderSettings() {
         <br><br>There is no grace period: every late minute counts.
         <br><br><strong>Regular hours / day</strong> and the OT multiplier above are only used as a fallback for anyone with no schedule set.
       </div>
+    </div>
+
+    <div class="card">
+      <h3 class="sec-title">Pay periods</h3>
+      <p class="small muted" style="margin-top:0">Your periods don't follow a rule a computer can work out — payday moves when it lands on a Sunday or a holiday, and the period boundary moves with it. So you set the dates. Set <strong>Pay period</strong> above to <em>Custom</em> to use these.</p>
+      <div class="row wrap-r" style="margin:12px 0">
+        <button class="btn sm" id="ppAdd">+ Add a period</button>
+        <button class="btn sm" id="ppGen">Suggest the next 6 months</button>
+        <button class="btn sm ghost" id="ppClear">Clear all</button>
+      </div>
+      <div id="ppList"></div>
+      <div class="note" style="margin-top:12px">Each period needs a <strong>first day</strong>, a <strong>last day</strong> and the <strong>payout day</strong>. The payout day is only a label — it tells you and HR when the money goes out, and appears on the Payroll screen and the cash sheet. It doesn't change anyone's pay.
+      <br><br><strong>Suggest the next 6 months</strong> fills in the plain 1–14 and 15–end pattern with payday on the 15th and the last day, and moves any payday that lands on a Sunday or a holiday one day earlier. Treat it as a starting point and correct whatever doesn't match — it can't know which holidays you actually close for.</div>
     </div>
 
     <div class="card">
@@ -3526,6 +3654,7 @@ function renderSettings() {
       deductUndertime: $("#sUnder").checked,
       detectSwaps: $("#sSwaps").checked,
       payPeriod: $("#sPeriod").value,
+      payPeriods: SETTINGS.payPeriods || [],
       sssRate: Math.max(0, Number($("#sSss").value) || 0),
       philhealthRate: Math.max(0, Number($("#sPhil").value) || 0),
       pagibigFixed: Math.max(0, Number($("#sPag").value) || 0),
@@ -3579,6 +3708,26 @@ function renderSettings() {
       else { linkBox.select(); toast("Sharing isn't available here — copy the link instead"); }
     };
   }
+
+  drawPeriods();
+  $("#ppAdd").onclick = () => editPeriod(null);
+  $("#ppGen").onclick = () => {
+    const sug = suggestPeriods(6);
+    confirmBox(
+      `Fill in <strong>${sug.length}</strong> periods for the next six months, using the usual 1–14 / 15–end pattern?`
+      + `<br><br>${sug.slice(0, 4).map(x => `${fmtDateShort(x.from)} – ${fmtDateShort(x.to)} · paid ${fmtDateShort(x.pay)}`).join("<br>")}<br>…`
+      + `<br><br>Any paydays landing on a Sunday or a holiday have been moved earlier, and the period boundaries moved with them. <strong>Check every row</strong> — the app doesn't know which holidays you close for, and it can't make the judgement calls you do.`
+      + `<br><br>This replaces any periods already listed.`,
+      () => {
+        SETTINGS.payPeriods = sug;
+        SETTINGS.payPeriod = "custom";
+        persistPeriods(); PF.from = ""; renderSettings();
+        toast("Filled in — now check each row", 5000);
+      }, "Fill them in");
+  };
+  $("#ppClear").onclick = () => confirmBox("Remove every pay period you've set? The built-in patterns take over again.", () => {
+    SETTINGS.payPeriods = []; persistPeriods(); PF.from = ""; renderSettings(); toast("Cleared");
+  }, "Clear");
 
   drawHolidays();
   $("#holAdd").onclick = () => editHoliday(null);
@@ -3751,6 +3900,126 @@ function renderSettings() {
   $("#bkFile").onchange = restoreBackup;
   $("#bkPurge").onclick = purgePhotos;
   storageInfo();
+}
+
+/* ---------------- pay periods ---------------- */
+const persistPeriods = () => { persistSet(); Sync.pushPayRules(); drawPeriods(); };
+
+function drawPeriods() {
+  const el = $("#ppList"); if (!el) return;
+  const list = customPeriods();
+  if (!list.length) {
+    el.innerHTML = `<div class="empty">No periods set. Press <strong>Suggest the next 6 months</strong> to start from the usual pattern, then correct anything that doesn't match.</div>`;
+    return;
+  }
+  const tk = todayKey();
+  /* Gaps and overlaps are the whole risk here: a day in neither period is a
+     day nobody gets paid for, and a day in two is a day paid twice. Neither is
+     visible by reading a list of dates, so the app checks. */
+  const warn = [];
+  for (let i = 1; i < list.length; i++) {
+    const prevEnd = parseKey(list[i - 1].to), thisStart = parseKey(list[i].from);
+    const gapDays = Math.round((thisStart - prevEnd) / 86400000);
+    if (gapDays > 1) warn.push(`Nothing covers ${fmtDateShort(dayKey(new Date(prevEnd.getTime() + 86400000)))}${gapDays > 2 ? " to " + fmtDateShort(dayKey(new Date(thisStart.getTime() - 86400000))) : ""} — those shifts would be paid in no period at all.`);
+    if (gapDays < 1) warn.push(`${fmtDateShort(list[i].from)} is in two periods at once — it would be paid twice.`);
+  }
+  el.innerHTML = `
+    ${warn.map(w => `<div class="strip err" style="margin-bottom:8px"><span class="dot"></span>${esc(w)}</div>`).join("")}
+    <div class="tbl-scroll" style="max-height:380px;overflow-y:auto"><table>
+      <thead><tr><th>Period</th><th>Days</th><th>Payout day</th><th></th></tr></thead>
+      <tbody>${list.slice().reverse().map(p => {
+        const days = Math.round((parseKey(p.to) - parseKey(p.from)) / 86400000) + 1;
+        const now = tk >= p.from && tk <= p.to;
+        return `<tr style="${p.to < tk && !now ? "opacity:.55" : ""}">
+          <td><strong>${fmtDateShort(p.from)} – ${fmtDateShort(p.to)}</strong>${now ? ` <span class="pill in">CURRENT</span>` : ""}</td>
+          <td class="num">${days}</td>
+          <td>${p.pay ? fmtDateShort(p.pay) : `<span class="muted">—</span>`}</td>
+          <td><button class="btn sm" data-pp="${esc(p.from)}">Edit</button></td>
+        </tr>`;
+      }).join("")}</tbody>
+    </table></div>
+    <div class="small muted" style="margin-top:8px">${list.length} period(s) · ${fmtDateShort(list[0].from)} to ${fmtDateShort(list[list.length - 1].to)}</div>`;
+  $$("#ppList [data-pp]").forEach(b => b.onclick = () => editPeriod(b.dataset.pp));
+}
+
+function editPeriod(fromKey) {
+  const p = fromKey ? customPeriods().find(x => x.from === fromKey) : null;
+  modal({
+    title: p ? "Edit pay period" : "Add a pay period",
+    body: `
+      <div class="grid3">
+        <div class="field"><label class="f">First day</label><input type="date" id="ppFrom" value="${esc(p?.from || "")}"></div>
+        <div class="field"><label class="f">Last day</label><input type="date" id="ppTo" value="${esc(p?.to || "")}"></div>
+        <div class="field"><label class="f">Payout day</label><input type="date" id="ppPay" value="${esc(p?.pay || "")}"></div>
+      </div>
+      <div id="ppSpan"></div>
+      <div class="note">The <strong>last day</strong> is included — a period ending on the 14th covers shifts worked on the 14th. The payout day is usually the day after, but set it to whatever you actually pay.</div>`,
+    actions: [
+      ...(p ? [{ label: "Delete", cls: "danger", onClick: (el, close) => {
+        SETTINGS.payPeriods = (SETTINGS.payPeriods || []).filter(x => x.from !== p.from);
+        persistPeriods(); close(); toast("Period removed");
+      } }] : []),
+      { label: "Cancel" },
+      { label: "Save", cls: "primary", onClick: (el, close) => {
+        const from = $("#ppFrom", el).value, to = $("#ppTo", el).value, pay = $("#ppPay", el).value;
+        if (!from || !to) { toast("Both the first and last day are needed"); return; }
+        if (to < from) { toast("The last day can't be before the first"); return; }
+        SETTINGS.payPeriods = (SETTINGS.payPeriods || []).filter(x => !p || x.from !== p.from);
+        SETTINGS.payPeriods.push({ from, to, pay: pay || "" });
+        persistPeriods(); close(); PF.from = ""; toast("Saved");
+      } }
+    ]
+  });
+  setTimeout(() => {
+    const el = $("#modalRoot .overlay:last-child"); if (!el) return;
+    const a = $("#ppFrom", el), b = $("#ppTo", el), span = $("#ppSpan", el);
+    const draw = () => {
+      if (!a.value || !b.value) { span.innerHTML = ""; return; }
+      if (b.value < a.value) { span.innerHTML = `<div class="strip err"><span class="dot"></span>The last day is before the first day.</div>`; return; }
+      const days = Math.round((parseKey(b.value) - parseKey(a.value)) / 86400000) + 1;
+      span.innerHTML = `<div class="strip ok"><span class="dot"></span>${days} day${days > 1 ? "s" : ""}, ${fmtDateShort(a.value)} to ${fmtDateShort(b.value)} inclusive</div>`;
+    };
+    a.oninput = b.oninput = draw; draw();
+  }, 40);
+}
+
+/**
+ * A starting point, not an answer.
+ *
+ * Fills in 1–14 and 15–end with payday on the 15th and the last day, stepping a
+ * payday back off a Sunday or a holiday and pulling the period boundary with
+ * it. It cannot know which holidays the shop actually closes for, or the
+ * judgement calls, so every row is editable and the note says so.
+ */
+function suggestPeriods(months) {
+  const isBlocked = k => {
+    if (parseKey(k).getDay() === 0) return true;                    // Sunday
+    const h = (SETTINGS.holidays || []).find(x => x.date === k);
+    return !!(h && h.type !== "working");
+  };
+  const stepBack = k => {
+    let d = parseKey(k), guard = 0;
+    while (isBlocked(dayKey(d)) && guard++ < 7) d.setDate(d.getDate() - 1);
+    return dayKey(d);
+  };
+  const minus1 = k => { const d = parseKey(k); d.setDate(d.getDate() - 1); return dayKey(d); };
+
+  const out = [];
+  const now = new Date();
+  let cursor = null;   // first day of the next period
+  for (let i = 0; i < months; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() + i, 1);
+    const y = d.getFullYear(), m = d.getMonth();
+    const lastDay = new Date(y, m + 1, 0).getDate();
+    [15, lastDay].forEach(nominal => {
+      const payday = stepBack(`${y}-${pad(m + 1)}-${pad(nominal)}`);
+      const from = cursor || `${y}-${pad(m + 1)}-01`;
+      const to = minus1(payday);
+      if (to >= from) out.push({ from, to, pay: payday });
+      cursor = payday;      // the next period starts on the day this one is paid
+    });
+  }
+  return out;
 }
 
 /* ---------------- holiday calendar ---------------- */
