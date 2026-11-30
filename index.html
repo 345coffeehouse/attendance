@@ -3171,10 +3171,17 @@ function schedHistoryBlock(e) {
     const p = parseSlot((slots || [])[i], SETTINGS);
     return p ? `${d} ${p.start}–${p.end}` : `${d} off`;
   }).join(" · ");
+  /* "Until Nov 23" is ambiguous — is the 23rd the last old day or the first new
+     one? Show the actual last day instead, so there is nothing to interpret. */
+  const dayBefore = k => { const d = parseKey(k); d.setDate(d.getDate() - 1); return dayKey(d); };
   const rows = hist.map((h, i) => `
     <tr>
-      <td style="white-space:nowrap"><strong>${i === 0 ? "Now" : "Until " + fmtDateShort(hist[i - 1].from)}</strong>
-        <div class="tiny muted">from ${fmtDateShort(h.from)}</div></td>
+      <td style="white-space:nowrap"><strong>${i === 0
+          ? "Now — since " + fmtDateShort(h.from)
+          : fmtDateShort(h.from) + " to " + fmtDateShort(dayBefore(hist[i - 1].from))}</strong>
+        <div class="tiny muted">${i === 0
+          ? "first day on this shift: " + fmtDateShort(h.from)
+          : "last day on this shift: " + fmtDateShort(dayBefore(hist[i - 1].from))}</div></td>
       <td class="tiny">${esc(line(h.slots))}</td>
       <td><button class="btn sm danger" type="button" data-era="${esc(h.from)}">Remove</button></td>
     </tr>`).join("");
@@ -3216,10 +3223,7 @@ function askEffectiveFrom(e, oldWeek, newWeek, done) {
       <p class="small">You've changed <strong>${esc(e.name)}</strong>'s weekly schedule, and they already have recorded shifts. The app needs to know which of those were worked under the <em>old</em> roster, or it will recalculate all of them against the new one and change pay you've already settled.</p>
       <div class="field"><label class="f">The new shift started on</label>
         <input type="date" id="schedFrom" value="${todayKey()}"></div>
-      <div class="note">
-        <strong>Before that date:</strong><br><span class="tiny muted">${esc(sum(oldWeek))}</span>
-        <br><br><strong>From that date on:</strong><br><span class="tiny muted">${esc(sum(newWeek))}</span>
-      </div>
+      <div id="schedPreview" class="note"></div>
       <div class="note" style="margin-top:10px">If you're fixing a schedule that was simply <em>entered wrongly</em> — it was never right — choose <strong>Correct it everywhere</strong> instead. That does rewrite past pay, which is what you want when the old figures were wrong to begin with.</div>`,
     actions: [
       { label: "Cancel" },
@@ -3231,6 +3235,24 @@ function askEffectiveFrom(e, oldWeek, newWeek, done) {
         } }
     ]
   });
+  /* Spell the split out in real dates as the date box changes. "Before that
+     date" and "from that date on" are correct but make the reader do the
+     arithmetic, and getting it off by one day is a whole shift of wrong pay. */
+  setTimeout(() => {
+    const el = $("#modalRoot .overlay:last-child"); if (!el) return;
+    const box = $("#schedPreview", el), inp = $("#schedFrom", el);
+    const draw = () => {
+      const from = inp.value;
+      if (!from) { box.innerHTML = "Pick the date the new shift started."; return; }
+      const d = parseKey(from); d.setDate(d.getDate() - 1);
+      box.innerHTML = `<strong>Up to and including ${fmtDateShort(dayKey(d))}</strong> — the old shift:<br>
+        <span class="tiny muted">${esc(sum(oldWeek))}</span>
+        <br><br><strong>From ${fmtDateShort(from)} onwards</strong> — the new shift:<br>
+        <span class="tiny muted">${esc(sum(newWeek))}</span>`;
+    };
+    inp.oninput = inp.onchange = draw;
+    draw();
+  }, 40);
 }
 
 const DEFAULT_SLOT = () => (SETTINGS.shiftStart || "08:00") + "-" + (SETTINGS.shiftEnd || "17:00");
