@@ -524,6 +524,8 @@ const SCRIPT_NEEDS = [
   { id: "pay-rules", label: "shared pay rules, so every device agrees" },
   { id: "staff-removal", label: "deleting staff who have attendance history" },
   { id: "floor-late", label: "charging whole late minutes only" },
+  { id: "owner-tier", label: "telling the owner's device apart from HR's" },
+  { id: "schedule-history", label: "paying old shifts against the roster of the day" },
 ];
 
 /* ------------------------- storage ------------------------- */
@@ -1456,7 +1458,7 @@ function shiftForRecord(rec, emp, st, employees) {
   // Someone with no roster at all isn't swapping anything — they have no shift to
   // swap away from. Leave them on the pay-the-clock fallback rather than guessing
   // them into a shift they were never assigned.
-  const rostered = ((emp && emp.weekSchedule) || []).some(s => !!parseSlot(s, st));
+  const rostered = (rosterOn(emp, rec.date) || []).some(s => !!parseSlot(s, st));
   if (!st.detectSwaps || !rec.inAt || !rostered) return Object.assign({ swapped: false, matched: !own.off }, own);
 
   const pool = rosterShifts(employees || EMPLOYEES, st);
@@ -3050,7 +3052,8 @@ function editEmp(id) {
       <h3 class="sec-title" style="margin-top:18px">Weekly schedule</h3>
       <p class="small muted" style="margin-top:0"><strong>Set both the start and the end time for every day they work.</strong> This is what their pay is based on — an 8-hour shift pays 8 hours whether they tap in two minutes early or two minutes late. Tick <em>Off</em> for a rest day; if they get called in anyway it's flagged for you to review and paid at the plain rate.</p>
       <div id="fSched"></div>
-      <div class="note" style="margin-top:12px">Hourly rate × their scheduled hours is what they earn. Arriving late or leaving early is deducted per minute; staying past the end time is overtime and pays nothing until you approve it.</div>`,
+      <div class="note" style="margin-top:12px">Hourly rate × their scheduled hours is what they earn. Arriving late or leaving early is deducted per minute; staying past the end time is overtime and pays nothing until you approve it.</div>
+      ${schedHistoryBlock(e)}`,
     actions: [
       ...(e ? [{
         label: "Delete", cls: "danger", onClick: (el, close) => {
@@ -3109,8 +3112,18 @@ function editEmp(id) {
             if (e) {
               if (from) {
                 const hist = (e.schedHistory || []).slice();
-                // the roster being replaced covers everything up to `from`
-                hist.push({ from: earliestFor(e), slots: oldWeek });
+                /* When did the roster being REPLACED start?
+                   If there's already history, it started on the newest entry's
+                   date. Only when there is none does it reach back to their
+                   first ever shift.
+
+                   Getting this wrong was the bug: every save filed the current
+                   roster under the FIRST-EVER date, so a second save overwrote
+                   the original era with the new hours and the whole history
+                   collapsed to one roster — silently undoing the fix and
+                   repaying every past shift against the new shift. */
+                const curFrom = hist.length ? hist[0].from : earliestFor(e);
+                if (!hist.some(h => h.from === curFrom)) hist.push({ from: curFrom, slots: oldWeek });
                 hist.push({ from, slots: data.weekSchedule });
                 e.schedHistory = tidyHistory(hist);
               }
@@ -3129,7 +3142,47 @@ function editEmp(id) {
   setTimeout(() => {
     const el = $("#modalRoot .overlay:last-child");
     renderScheduleRows($("#fSched", el), weekScheduleFor(e));
+    $$("[data-era]", el).forEach(b => b.onclick = () => {
+      const from = b.dataset.era;
+      confirmBox(
+        `Remove the schedule starting <strong>${fmtDateShort(from)}</strong>?`
+        + `<br><br>Every shift in that stretch will be repaid against whichever roster then covers it. Only do this if the row is wrong.`,
+        () => {
+          e.schedHistory = (e.schedHistory || []).filter(h => h.from !== from);
+          persistEmp(); Sync.pushEmployees(); renderTab(CUR_TAB);
+          toast("Removed — reopen this person to see the rest");
+          b.closest("tr").remove();
+        }, "Remove");
+    });
   }, 40);
+}
+
+/**
+ * Show which roster applied when, inside the employee screen.
+ *
+ * Without this the history is invisible: pay quietly depends on it, and the
+ * only way to tell whether it is right is to open old payslips and check the
+ * arithmetic. A wrong entry here is worth real money, so it is worth seeing.
+ */
+function schedHistoryBlock(e) {
+  const hist = (e && e.schedHistory) || [];
+  if (!hist.length) return "";
+  const line = slots => DAY_NAMES.map((d, i) => {
+    const p = parseSlot((slots || [])[i], SETTINGS);
+    return p ? `${d} ${p.start}–${p.end}` : `${d} off`;
+  }).join(" · ");
+  const rows = hist.map((h, i) => `
+    <tr>
+      <td style="white-space:nowrap"><strong>${i === 0 ? "Now" : "Until " + fmtDateShort(hist[i - 1].from)}</strong>
+        <div class="tiny muted">from ${fmtDateShort(h.from)}</div></td>
+      <td class="tiny">${esc(line(h.slots))}</td>
+      <td><button class="btn sm danger" type="button" data-era="${esc(h.from)}">Remove</button></td>
+    </tr>`).join("");
+  return `
+    <h3 class="sec-title" style="margin-top:18px">Earlier schedules</h3>
+    <p class="small muted" style="margin-top:0">Shifts are paid against the roster that was in force on the day they were worked. Changing the schedule above adds a new row here; it never rewrites these.</p>
+    <div id="fHist" class="tbl-scroll"><table><tbody>${rows}</tbody></table></div>
+    <div class="note">Remove a row only if it is wrong. Doing so repays every shift in that stretch against whichever roster then covers it.</div>`;
 }
 
 /** The day this person's records begin — the old roster must reach back at least that far. */
