@@ -1420,14 +1420,21 @@ const SWAP_OWN_GAP_MIN = 120;   // own shift must be off by at least this much..
 const SWAP_MATCH_MIN = 45;      // ...and another must fit this closely, to call it a swap
 
 /** Every distinct shift in the roster, as parsed slots. */
-/* Every distinct shift the shop runs. Swap detection matches a clock-in
-   against this pool, so it has to include retired shifts too — otherwise a
-   November record would be matched against December's roster. */
-function rosterShifts(employees, st) {
+/* Every distinct shift the shop ran ON A GIVEN DATE.
+   The date is the whole point. Swap detection snaps a clock-in to the nearest
+   shift in this pool, so a pool containing shifts that did not exist yet lets
+   a future roster reach back and claim an old record: Kristein clocked in at
+   1:43 PM on 14 November and was matched to a 13:30 shift that only began on
+   the 23rd, because it happened to sit 4 minutes closer than the 14:00 shift
+   she was actually on.
+   Pass no date and you get every shift ever rostered — that is for listing the
+   options in a dropdown, never for matching. */
+function rosterShifts(employees, st, dateKey) {
   const seen = {}, out = [];
   (employees || []).forEach(e => {
-    const slots = (e.weekSchedule || []).concat(
-      ...((e.schedHistory || []).map(h => h.slots || [])));
+    const slots = dateKey
+      ? (rosterOn(e, dateKey) || [])
+      : (e.weekSchedule || []).concat(...((e.schedHistory || []).map(h => h.slots || [])));
     slots.forEach(slot => {
       const p = parseSlot(slot, st);
       if (p && !seen[p.startMin + "-" + p.endMin]) { seen[p.startMin + "-" + p.endMin] = 1; out.push(p); }
@@ -1461,7 +1468,7 @@ function shiftForRecord(rec, emp, st, employees) {
   const rostered = (rosterOn(emp, rec.date) || []).some(s => !!parseSlot(s, st));
   if (!st.detectSwaps || !rec.inAt || !rostered) return Object.assign({ swapped: false, matched: !own.off }, own);
 
-  const pool = rosterShifts(employees || EMPLOYEES, st);
+  const pool = rosterShifts(employees || EMPLOYEES, st, rec.date);
   if (!pool.length) return Object.assign({ swapped: false, matched: !own.off }, own);
 
   let best = null, bestGap = Infinity;
