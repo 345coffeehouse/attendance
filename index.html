@@ -973,8 +973,8 @@ const Sync = {
       shiftOverride: rec.shiftOverride || "",
       autoClosed: !!rec.autoClosed,
       edited: !!rec.edited, unlocked: !!rec.unlocked,
-      roster: EMPLOYEES.map(x => ({ weekSchedule: x.weekSchedule || [] })),   // lets the backend match swaps too
-      employee: { id: e.id, name: e.name || "(unknown)", role: e.role || "", rate: Number(e.rate || 0), weekSchedule: e.weekSchedule || null, shiftStart: e.shiftStart || "", restDays: e.restDays || [] },
+      roster: EMPLOYEES.map(x => ({ weekSchedule: x.weekSchedule || [], schedHistory: x.schedHistory || [] })),   // lets the backend match swaps too
+      employee: { id: e.id, name: e.name || "(unknown)", role: e.role || "", rate: Number(e.rate || 0), weekSchedule: e.weekSchedule || null, schedHistory: e.schedHistory || [], shiftStart: e.shiftStart || "", restDays: e.restDays || [] },
       inPhotoId: rec.inPhotoDriveId || "", outPhotoId: rec.outPhotoDriveId || ""
     };
     if (SETTINGS.syncPhotos) {
@@ -1125,7 +1125,16 @@ const Sync = {
     // Deliberately deleted. Never put them back, however they arrive.
     if (isRemoved(incoming.id)) return;
     const byId = EMPLOYEES.find(e => e.id === incoming.id);
-    if (byId) { Object.assign(byId, incoming, { fromSheet: false }); return; }
+    if (byId) {
+      // An older Sheet (or an older script) sends no history at all. Never let
+      // that empty list erase a local one — that would put the pay-rewriting
+      // bug straight back, silently, on the next sync.
+      const keepHist = (!incoming.schedHistory || !incoming.schedHistory.length) && byId.schedHistory && byId.schedHistory.length
+        ? byId.schedHistory : null;
+      Object.assign(byId, incoming, { fromSheet: false });
+      if (keepHist) byId.schedHistory = keepHist;
+      return;
+    }
 
     const key = String(incoming.name || "").trim().toLowerCase();
     const byName = EMPLOYEES.find(e => String(e.name || "").trim().toLowerCase() === key);
@@ -1340,9 +1349,45 @@ const fmtSlot = slot => { const p = parseSlot(slot, SETTINGS); return p ? p.star
  * An employee's rostered shift for a given date.
  * @returns {off, slot, start, end, hours, legacy}
  */
+/* ===================================================================
+   WHICH ROSTER WAS IN FORCE THAT DAY?
+   ===================================================================
+   Each person used to have exactly one weekly schedule, with no date on
+   it. Pay asked "what shift does this person work on a Tuesday" — present
+   tense — so the moment a shift changed, every shift they had EVER worked
+   was recomputed against the new roster. Moving someone's hours silently
+   rewrote finished payroll, including periods already paid out.
+
+   `schedHistory` is a list of earlier rosters, each stamped with the date
+   it took effect, newest first. A record from 20 November is paid against
+   November's roster even after the roster changes on the 23rd.
+
+   An employee with no history behaves exactly as before, so nothing that
+   already works needs touching.
+   =================================================================== */
+function rosterOn(emp, dateKey) {
+  const hist = emp && emp.schedHistory;
+  if (hist && hist.length && dateKey) {
+    // newest first: the first entry that had already started by this date
+    for (let i = 0; i < hist.length; i++) {
+      if (hist[i] && hist[i].from && hist[i].from <= dateKey && hist[i].slots) return hist[i].slots;
+    }
+  }
+  return (emp && emp.weekSchedule) || null;
+}
+/** The roster change in force on a date, if it isn't the current one. */
+function rosterEraOn(emp, dateKey) {
+  const hist = emp && emp.schedHistory;
+  if (!hist || !hist.length || !dateKey) return null;
+  for (let i = 0; i < hist.length; i++) {
+    if (hist[i] && hist[i].from && hist[i].from <= dateKey) return hist[i];
+  }
+  return null;
+}
+
 function scheduleFor(emp, dateKey, st) {
   st = st || SETTINGS;
-  const ws = emp && emp.weekSchedule;
+  const ws = rosterOn(emp, dateKey);
   const raw = (ws && ws.length) ? (ws[parseKey(dateKey).getDay()] || "")
     : (emp && emp.shiftStart ? emp.shiftStart : "");
   const p = parseSlot(raw, st);
@@ -1351,7 +1396,8 @@ function scheduleFor(emp, dateKey, st) {
 }
 /** Is this date one of the employee's days off? */
 function isRestDay(dateKey, emp) {
-  if (emp && emp.weekSchedule && emp.weekSchedule.length) return scheduleFor(emp, dateKey).off;
+  const ws = rosterOn(emp, dateKey);
+  if (ws && ws.length) return scheduleFor(emp, dateKey).off;
   const rd = emp && emp.restDays;               // legacy fallback for older employee records
   if (!rd || !rd.length) return false;
   return rd.indexOf(parseKey(dateKey).getDay()) !== -1;
@@ -1372,10 +1418,15 @@ const SWAP_OWN_GAP_MIN = 120;   // own shift must be off by at least this much..
 const SWAP_MATCH_MIN = 45;      // ...and another must fit this closely, to call it a swap
 
 /** Every distinct shift in the roster, as parsed slots. */
+/* Every distinct shift the shop runs. Swap detection matches a clock-in
+   against this pool, so it has to include retired shifts too — otherwise a
+   November record would be matched against December's roster. */
 function rosterShifts(employees, st) {
   const seen = {}, out = [];
   (employees || []).forEach(e => {
-    (e.weekSchedule || []).forEach(slot => {
+    const slots = (e.weekSchedule || []).concat(
+      ...((e.schedHistory || []).map(h => h.slots || [])));
+    slots.forEach(slot => {
       const p = parseSlot(slot, st);
       if (p && !seen[p.startMin + "-" + p.endMin]) { seen[p.startMin + "-" + p.endMin] = 1; out.push(p); }
     });
@@ -3044,8 +3095,34 @@ function editEmp(id) {
             active: $("#fActive", el).value === "1",
             weekSchedule: readScheduleRows($("#fSched", el))
           };
-          if (e) Object.assign(e, data); else EMPLOYEES.push(Object.assign({ id: uid() }, data));
-          persistEmp(); Sync.pushEmployees(); close(); renderTab(CUR_TAB); toast("Saved");
+
+          /* A changed schedule needs a DATE, or it rewrites the past.
+             Saving used to replace the only roster the app had, and every
+             finished shift was then repaid against the new hours. So when the
+             schedule actually changes on someone who already has records, ask
+             when it started — and file the old roster away under that date. */
+          const oldWeek = e ? (e.weekSchedule || []) : null;
+          const changed = e && JSON.stringify(oldWeek) !== JSON.stringify(data.weekSchedule);
+          const hasHistory = e && RECORDS.some(r => r.empId === e.id);
+
+          const commit = (from) => {
+            if (e) {
+              if (from) {
+                const hist = (e.schedHistory || []).slice();
+                // the roster being replaced covers everything up to `from`
+                hist.push({ from: earliestFor(e), slots: oldWeek });
+                hist.push({ from, slots: data.weekSchedule });
+                e.schedHistory = tidyHistory(hist);
+              }
+              Object.assign(e, data);
+            } else EMPLOYEES.push(Object.assign({ id: uid() }, data));
+            persistEmp(); Sync.pushEmployees(); close(); renderTab(CUR_TAB);
+            toast(from ? `Saved — the new shift applies from ${fmtDateShort(from)}` : "Saved", 5000);
+          };
+
+          if (!changed || !hasHistory) return commit(null);
+          close();
+          askEffectiveFrom(e, oldWeek, data.weekSchedule, commit);
         }
       }]
   });
@@ -3053,6 +3130,54 @@ function editEmp(id) {
     const el = $("#modalRoot .overlay:last-child");
     renderScheduleRows($("#fSched", el), weekScheduleFor(e));
   }, 40);
+}
+
+/** The day this person's records begin — the old roster must reach back at least that far. */
+function earliestFor(e) {
+  let first = "";
+  RECORDS.forEach(r => { if (r.empId === e.id && r.date && (!first || r.date < first)) first = r.date; });
+  return first || "2000-01-01";
+}
+/** Newest first, one entry per start date, nothing without slots. */
+function tidyHistory(hist) {
+  const byDate = {};
+  (hist || []).forEach(h => { if (h && h.from && h.slots) byDate[h.from] = h.slots; });
+  return Object.keys(byDate).sort().reverse().map(from => ({ from, slots: byDate[from] }));
+}
+
+/**
+ * "From when does this new shift apply?"
+ *
+ * The only question that matters, and the app never used to ask it. Defaults
+ * to today, because the common case is a change taking effect now; the date
+ * box is there for the common-enough case of remembering a fortnight late.
+ */
+function askEffectiveFrom(e, oldWeek, newWeek, done) {
+  const sum = ws => DAY_NAMES.map((d, i) => {
+    const p = parseSlot((ws || [])[i], SETTINGS);
+    return `${d} ${p ? p.start + "–" + p.end : "off"}`;
+  }).join(" · ");
+  modal({
+    title: `When did this shift change?`,
+    body: `
+      <p class="small">You've changed <strong>${esc(e.name)}</strong>'s weekly schedule, and they already have recorded shifts. The app needs to know which of those were worked under the <em>old</em> roster, or it will recalculate all of them against the new one and change pay you've already settled.</p>
+      <div class="field"><label class="f">The new shift started on</label>
+        <input type="date" id="schedFrom" value="${todayKey()}"></div>
+      <div class="note">
+        <strong>Before that date:</strong><br><span class="tiny muted">${esc(sum(oldWeek))}</span>
+        <br><br><strong>From that date on:</strong><br><span class="tiny muted">${esc(sum(newWeek))}</span>
+      </div>
+      <div class="note" style="margin-top:10px">If you're fixing a schedule that was simply <em>entered wrongly</em> — it was never right — choose <strong>Correct it everywhere</strong> instead. That does rewrite past pay, which is what you want when the old figures were wrong to begin with.</div>`,
+    actions: [
+      { label: "Cancel" },
+      { label: "Correct it everywhere", onClick: (el, close) => { close(); done(null); } },
+      { label: "Apply from this date", cls: "primary", onClick: (el, close) => {
+          const from = $("#schedFrom", el).value;
+          if (!from) { toast("Pick the date the new shift started"); return; }
+          close(); done(from);
+        } }
+    ]
+  });
 }
 
 const DEFAULT_SLOT = () => (SETTINGS.shiftStart || "08:00") + "-" + (SETTINGS.shiftEnd || "17:00");
